@@ -1,1426 +1,634 @@
 package com.example.sanivox
 
 import android.Manifest
-import android.app.ProgressDialog
+import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
-import android.content.res.AssetManager
+import android.media.AudioManager
+import android.media.ToneGenerator
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
-import android.widget.Toast
-import androidx.activity.ComponentActivity
-import androidx.activity.compose.setContent
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.activity.enableEdgeToEdge
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.tween
-import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.tooling.preview.Preview
-import androidx.compose.ui.unit.dp
-import androidx.core.content.ContextCompat
-import com.example.sanivox.ui.theme.SanivoxTheme
-import org.vosk.Model
-import org.vosk.Recognizer
-import org.vosk.android.SpeechService
-import org.vosk.android.RecognitionListener
-import java.io.File
-import java.text.SimpleDateFormat
-import java.util.*
-import org.json.JSONObject
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.draw.alpha
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
+import android.os.StrictMode
+import android.provider.Settings
 import android.util.Log
-import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.filled.Settings
-import androidx.core.content.FileProvider
+import android.view.View
+import android.view.WindowManager
+import android.view.inspector.WindowInspector
+import android.widget.Toast
+import androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_WEAK
+import androidx.biometric.BiometricManager.Authenticators.DEVICE_CREDENTIAL
+import androidx.biometric.BiometricPrompt
+import androidx.fragment.app.FragmentActivity
+import android.os.SystemClock
+import com.example.sanivox.ui.PantallaBloqueo
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
+import com.example.sanivox.ui.PantallaPrincipal
+import com.example.sanivox.ui.theme.SanivoxTheme
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.FileOutputStream
+import org.json.JSONObject
+import org.vosk.Recognizer
+import org.vosk.android.RecognitionListener
+import org.vosk.android.SpeechService
+import java.io.File
 import java.io.IOException
 
+/**
+ * Controlador de la pantalla principal: expone el estado a Compose y gestiona el micrófono,
+ * el reconocedor de Vosk y las operaciones sobre carpetas y transcripciones.
+ */
+// FragmentActivity porque BiometricPrompt lo necesita.
+class MainActivity : FragmentActivity() {
 
-class MainActivity : ComponentActivity() {
+    sealed interface EstadoModelo {
+        data class Preparando(val progreso: Float) : EstadoModelo
+        data object Cargando : EstadoModelo
+        data object Listo : EstadoModelo
+        data class Error(val mensaje: String) : EstadoModelo
+    }
 
-    private lateinit var model: Model
-    private var speechService: SpeechService? = null
+    val estadoModelo = mutableStateOf<EstadoModelo>(EstadoModelo.Preparando(0f))
+    val permisoMicrofono = mutableStateOf(false)
+    val modoVoz = mutableStateOf(ProcesadorVoz.Modo.INACTIVO)
+    val transcripcionActiva = mutableStateOf(false)
+    val carpetaActual = mutableStateOf(AlmacenTranscripciones.CARPETA_GENERAL)
+    val carpetaPredeterminada = mutableStateOf(AlmacenTranscripciones.CARPETA_GENERAL)
+    val carpetas = mutableStateOf(listOf(AlmacenTranscripciones.CARPETA_GENERAL))
+    val palabraInicio = mutableStateOf(Preferencias.PALABRA_INICIO_DEFECTO)
+    val palabraFin = mutableStateOf(Preferencias.PALABRA_FIN_DEFECTO)
+    val palabrasClaveActivas = mutableStateOf(true)
+    val nombreModelo = mutableStateOf<String?>(null)
+    /** Se incrementa al cambiar los datos en disco para que la lista se recargue. */
+    val versionDatos = mutableIntStateOf(0)
+    val avisos = SnackbarHostState()
+    val bloqueada = mutableStateOf(false)
+
+    private val bloqueo = Bloqueo()
+    private lateinit var dialogoDesbloqueo: BiometricPrompt
+    private var pidiendoDesbloqueo = false
+
+    lateinit var almacen: AlmacenTranscripciones
+        private set
+    private val procesador = ProcesadorVoz()
     private var recognizer: Recognizer? = null
-    private var keywordRecognizer: Recognizer? = null
-    var keywordService: SpeechService? = null
-    private var recognizerThreadOcupado = false
+    private var speechService: SpeechService? = null
+    private var escuchando = false
+    private var accionTrasParar: (() -> Unit)? = null
+    private var visible = false
+    private var tono: ToneGenerator? = null
 
-    var actualizarTranscripciones: (() -> Unit)? = null
-    var carpetaActual: String = "General"
-    var transcripcionActiva: MutableState<Boolean> = mutableStateOf(false)
+    private val solicitudPermiso = registerForActivityResult(ActivityResultContracts.RequestPermission()) { concedido ->
+        permisoMicrofono.value = concedido
+        if (concedido) prepararModelo()
+    }
 
+    override fun attachBaseContext(newBase: Context) {
+        super.attachBaseContext(Preferencias.conIdioma(newBase))
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        activarStrictModeEnDepuracion()
         enableEdgeToEdge()
 
-        DarkModeController.darkMode.value = obtenerPreferencia(this, "modo_oscuro", false)
-
-        // Si ya tenemos permisos, iniciamos la app normalmente
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
-            == PackageManager.PERMISSION_GRANTED) {
-            inicializarAplicacionConReconocimiento()
-        } else {
-            solicitarPermisos()
-        }
-    }
-
-    private fun inicializarAplicacionConReconocimiento() {
-        val modelo = "vosk-model-es-0.42"
-        val destino = File(filesDir, modelo)
-
-        if (!packageManager.hasSystemFeature(PackageManager.FEATURE_MICROPHONE)) {
-            Toast.makeText(this, "Este dispositivo no tiene micrófono", Toast.LENGTH_LONG).show()
-            return
-        }
-
-        if (!destino.exists()) {
-            copiarModeloRecursivo(modelo, destino)
-        }
-
-        if (!cargarModeloVosk()) {
-            Toast.makeText(this, "Error: No se encontró el modelo de voz", Toast.LENGTH_LONG).show()
-        } else {
-            Toast.makeText(this, "Modelo cargado correctamente", Toast.LENGTH_SHORT).show()
-
-            val palabraClaveActiva = obtenerPreferencia(this, "palabra_clave_activa", true)
-            if (palabraClaveActiva && inicializarKeywordRecognizer()) {
-                escucharPalabraClave {
-                    runOnUiThread {
-                        if (speechService == null) {
-                            iniciarTranscripcion {
-                                Log.d("Sanivox", "Transcripción iniciada por palabra clave")
-                            }
-                        }
-                    }
+        almacen = AlmacenTranscripciones(
+            File(filesDir, "transcripciones"),
+            cifrado = CifradoAesGcm(ClaveDispositivo::obtener)
+        )
+        leerBloqueo()
+        bloqueada.value = bloqueo.bloqueadaAlAbrir()
+        dialogoDesbloqueo = BiometricPrompt(this, ContextCompat.getMainExecutor(this),
+            object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    pidiendoDesbloqueo = false
+                    bloqueada.value = false
+                    if (visible) iniciarEscucha()
                 }
+
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                    // Cancelado o sin más intentos: la pantalla sigue bloqueada con su botón.
+                    pidiendoDesbloqueo = false
+                }
+            })
+        DarkModeController.darkMode.value = Preferencias.modoOscuro(this)
+        refrescarCarpetas()
+        val predeterminada = Preferencias.carpetaPredeterminada(this)
+        carpetaPredeterminada.value =
+            if (almacen.existe(predeterminada)) predeterminada else AlmacenTranscripciones.CARPETA_GENERAL
+        carpetaActual.value = carpetaPredeterminada.value
+        leerAjustes()
+        lifecycleScope.launch {
+            val cifradas = withContext(Dispatchers.IO) {
+                Exportador.limpiar(this@MainActivity)
+                almacen.purgarPapelera()
+                almacen.cifrarPendientes()
+            }
+            if (cifradas > 0) versionDatos.intValue++
+        }
+
+        // El constructor de ToneGenerator bloquea; se crea en IO.
+        lifecycleScope.launch {
+            tono = withContext(Dispatchers.IO) {
+                try { ToneGenerator(AudioManager.STREAM_NOTIFICATION, 70) } catch (e: RuntimeException) { null }
             }
         }
 
         setContent {
             SanivoxTheme(darkTheme = DarkModeController.darkMode.value) {
-                Scaffold(modifier = Modifier.fillMaxSize()) { innerPadding ->
-                    TranscriptionScreen(modifier = Modifier.padding(innerPadding))
-                }
-            }
-        }
-    }
-
-
-
-    private fun solicitarPermisos() {
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
-            != PackageManager.PERMISSION_GRANTED) {
-            requestPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-        }
-    }
-
-    private val requestPermissionLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        if (!granted) {
-            Toast.makeText(this, "Permiso necesario para grabar audio", Toast.LENGTH_LONG).show()
-        } else {
-            inicializarAplicacionConReconocimiento()
-        }
-    }
-
-    fun cargarModeloVosk(): Boolean {
-        return try {
-            model = Model(File(filesDir, "vosk-model-es-0.42").absolutePath)
-            recognizer = Recognizer(model, 16000.0f)
-            true
-        } catch (e: IOException) {
-            Log.e("Sanivox", "Error cargando modelo Vosk", e)
-            false
-        }
-    }
-
-
-
-    fun copiarModeloRecursivo(assetPath: String, destino: File) {
-        try {
-            val archivos = assets.list(assetPath) ?: return
-
-            if (archivos.isEmpty()) {
-                val input = assets.open(assetPath)
-                val outFile = File(destino.parentFile, destino.name)
-                outFile.parentFile?.mkdirs()
-                val output = FileOutputStream(outFile)
-                input.copyTo(output)
-                input.close()
-                output.close()
-            } else {
-                // Es directorio
-                if (!destino.exists()) destino.mkdirs()
-                for (archivo in archivos) {
-                    copiarModeloRecursivo("$assetPath/$archivo", File(destino, archivo))
-                }
-            }
-        } catch (e: Exception) {
-            Log.e("Sanivox", "Error copiando: $assetPath", e)
-        }
-    }
-
-
-
-     fun inicializarKeywordRecognizer(): Boolean {
-        return try {
-            val keyword = obtenerString(this, "palabra_clave", "dakota")
-            keywordRecognizer = Recognizer(model, 16000.0f, "[\"$keyword\"]")
-            Log.d("Sanivox", "Recognizer de palabra clave '$keyword' inicializado")
-            true
-        } catch (e: Exception) {
-            Log.e("Sanivox", "Error al inicializar keywordRecognizer", e)
-            false
-        }
-    }
-
-
-
-
-    fun escucharPalabraClave(onDetectado: () -> Unit) {
-        if (keywordRecognizer == null) {
-            Toast.makeText(this, "Reconocedor de palabra clave no inicializado", Toast.LENGTH_SHORT).show()
-            Log.e("Sanivox", "Recognizer es null")
-            return
-        }
-
-        speechService?.stop()
-        speechService?.shutdown()
-        speechService = null
-
-        keywordService?.shutdown()
-        keywordService = null
-
-        keywordService = SpeechService(keywordRecognizer, 16000.0f)
-        Log.d("Sanivox", "SpeechService de palabra clave inicializado, empezando a escuchar ...")
-
-        keywordService?.startListening(object : RecognitionListener {
-            override fun onPartialResult(hypothesis: String?) {
-                Log.d("Sanivox", "Reconocimiento parcial (keyword): $hypothesis")
-            }
-
-            override fun onResult(hypothesis: String?) {
-                Log.d("Sanivox", "Resultado final (keyword): $hypothesis")
-                val texto = extraerTextoReconocido(hypothesis ?: "").trim()
-                Log.d("Sanivox", "Texto reconocido (keyword): '$texto'")
-
-                val keywordEsperada = obtenerString(this@MainActivity, "palabra_clave", "dakota")
-                if (texto.equals(keywordEsperada, ignoreCase = true)) {
-                    Log.i("Sanivox", "Palabra clave detectada.")
-
-                    lifecycleScope.launch {
-                        apagarKeywordServiceConEspera()
-                        delay(200)
-
-                        if (transcripcionActiva.value) {
-                            Log.i("Sanivox", "Transcripción activa: se detiene por palabra clave.")
-                            detenerTranscripcion()
-                            return@launch // ⬅️ Esto impide que se continúe y se inicie otra transcripción
-                        }
-
-                        if (!isMicrophoneInUse() && speechService == null) {
-                            Log.i("Sanivox", "No hay transcripción activa: se inicia nueva.")
-                            iniciarTranscripcion {
-                                Log.d("Sanivox", "Transcripción iniciada tras palabra clave.")
-                            }
-                        } else {
-                            Log.w("Sanivox", "No se pudo actuar tras palabra clave: micro ocupado o servicio activo.")
-                        }
-                    }
-                }
-            }
-
-
-            override fun onFinalResult(hypothesis: String?) {}
-            override fun onError(e: Exception?) {
-                Log.e("Sanivox", "Error keyword: ${e?.message}", e)
-                Toast.makeText(this@MainActivity, "Error keyword: ${e?.message}", Toast.LENGTH_SHORT).show()
-            }
-
-            override fun onTimeout() {
-                Log.w("Sanivox", "Timeout escuchando palabra clave")
-            }
-        })
-    }
-
-
-    fun iniciarTranscripcion(onNuevaTranscripcion: () -> Unit) {
-        if (recognizer == null) {
-            Log.e("Sanivox", "Recognizer nulo. No se puede iniciar transcripción.")
-            return
-        }
-
-        lifecycleScope.launch {
-            keywordService?.let { service ->
-                try {
-                    withContext(Dispatchers.IO) {
-                        service.stop()
-                        service.shutdown()
-                        keywordService = null
-                    }
-                    Log.d("Sanivox", "keywordService detenido correctamente")
-                } catch (e: Exception) {
-                    Log.e("Sanivox", "Error al detener keywordService", e)
-                }
-            }
-
-            var intentos = 0
-            while (isMicrophoneInUse() && intentos < 10) {
-                delay(100)
-                intentos++
-            }
-
-            if (isMicrophoneInUse()) {
-                Log.e("Sanivox", "Micrófono aún ocupado. Abortando.")
-                return@launch
-            }
-
-            try {
-                transcripcionActiva.value = true
-                speechService = SpeechService(recognizer, 16000.0f)
-                recognizerThreadOcupado = true
-
-                speechService?.startListening(object : RecognitionListener {
-                    override fun onPartialResult(hypothesis: String?) {
-                        Log.d("Sanivox", "Parcial: $hypothesis")
-                        val texto = extraerTextoReconocido(hypothesis ?: "").trim()
-                        val palabraClave = obtenerString(this@MainActivity, "palabra_clave", "dakota")
-                        if (texto.contains(palabraClave, ignoreCase = true)) {
-                            Log.i("Sanivox", "Palabra clave detectada dentro de transcripción activa. Deteniendo...")
-                            detenerTranscripcion()
-                        }
-                    }
-
-                    override fun onResult(hypothesis: String?) {
-                        val textoPlano = extraerTextoReconocido(hypothesis ?: "")
-                        if (textoPlano.isNotBlank()) {
-                            guardarYActualizar(textoPlano, onNuevaTranscripcion)
-                        }
-                    }
-
-                    override fun onFinalResult(hypothesis: String?) {
-                        recognizerThreadOcupado = false
-                        val textoPlano = extraerTextoReconocido(hypothesis ?: "")
-                        if (textoPlano.isNotBlank()) {
-                            guardarYActualizar(textoPlano, onNuevaTranscripcion)
-                        }
-                        detenerTranscripcion()
-                    }
-
-                    override fun onError(e: Exception?) {
-                        recognizerThreadOcupado = false
-                        Log.e("Sanivox", "Error transcripción: ${e?.message}", e)
-                        detenerTranscripcion()
-                    }
-
-                    override fun onTimeout() {
-                        recognizerThreadOcupado = false
-                        Log.w("Sanivox", "Timeout transcripción")
-                        detenerTranscripcion()
-                    }
-                })
-
-            } catch (e: Exception) {
-                recognizerThreadOcupado = false
-                Log.e("Sanivox", "Fallo iniciando transcripción", e)
-                detenerTranscripcion()
-            }
-        }
-    }
-
-
-
-
-    private fun guardarYActualizar(textoPlano: String, actualizarUI: () -> Unit) {
-        val palabraClave1 = obtenerString(this, "palabra_clave", "dakota")
-        val limpio = textoPlano
-            .replace("\\b${Regex.escape(palabraClave1)}\\b".toRegex(RegexOption.IGNORE_CASE), "")
-            .trim()
-
-
-        if (limpio.isBlank()) return
-
-        val palabraClave2 = obtenerString(this, "palabra_clave", "dakota")
-        if (limpio.equals(palabraClave2, ignoreCase = true)) return
-
-        val timestamp = SimpleDateFormat("dd-MM-yyyy HH:mm:ss", Locale.getDefault()).format(Date())
-        val resultado = "$timestamp → $limpio"
-        guardarTranscripcion(resultado)
-
-        runOnUiThread {
-            actualizarUI()
-            actualizarTranscripciones?.invoke()
-        }
-    }
-
-
-
-
-    fun detenerTranscripcion() {
-        lifecycleScope.launch {
-            Log.d("Sanivox", "Deteniendo servicios de transcripción...")
-
-            try {
-                withContext(Dispatchers.IO) {
-                    speechService?.stop()
-                    speechService?.shutdown()
-                    speechService = null
-                }
-                Log.d("Sanivox", "speechService detenido correctamente.")
-            } catch (e: Exception) {
-                Log.e("Sanivox", "Error al detener speechService", e)
-            }
-
-            try {
-                withContext(Dispatchers.IO) {
-                    keywordService?.stop()
-                    keywordService?.shutdown()
-                    keywordService = null
-                }
-            } catch (e: Exception) {
-                Log.e("Sanivox", "Error al detener keywordService", e)
-            }
-
-            runOnUiThread {
-                transcripcionActiva.value = false
-                Log.d("Sanivox", "Transcripción terminada. Esperando 1s para reactivar palabra clave...")
-
-                Handler(Looper.getMainLooper()).postDelayed({
-                    lifecycleScope.launch {
-                        var intentos = 0
-                        while (recognizerThreadOcupado && intentos < 10) {
-                            Log.d("Sanivox", "Esperando a que se libere recognizerThread...")
-                            delay(100)
-                            intentos++
-                        }
-
-                        if (!recognizerThreadOcupado && speechService == null && keywordService == null) {
-                            if (obtenerPreferencia(this@MainActivity, "palabra_clave_activa", true)) {
-                                escucharPalabraClave {
-                                    if (speechService == null) {
-                                        iniciarTranscripcion {}
-                                    }
-                                }
-                            }
-                        } else {
-                            Log.w("Sanivox", "No se reactivó palabra clave: recognizer aún ocupado o servicios activos.")
-                        }
-                    }
-                }, 1000)
-            }
-        }
-    }
-
-
-    fun generarArchivoJson(context: Context, carpeta: String): File? {
-        val carpetaTranscripciones = File(context.filesDir, "transcripciones/$carpeta")
-        if (!carpetaTranscripciones.exists()) return null
-
-        val transcripciones = carpetaTranscripciones.listFiles()
-            ?.sortedBy { it.name }
-            ?.mapNotNull { it.readTextOrNull() }
-            ?: return null
-
-        val jsonArray = org.json.JSONArray()
-        transcripciones.forEach { texto ->
-            val partes = texto.split("→")
-            val fecha = partes.getOrNull(0)?.trim() ?: ""
-            val contenido = partes.getOrNull(1)?.trim() ?: texto
-            val obj = JSONObject()
-            obj.put("fecha", fecha)
-            obj.put("contenido", contenido)
-            jsonArray.put(obj)
-        }
-
-        val resultado = JSONObject()
-        resultado.put("carpeta", carpeta)
-        resultado.put("transcripciones", jsonArray)
-
-        val archivoJson = File(context.cacheDir, "transcripciones_$carpeta.json")
-        archivoJson.writeText(resultado.toString(4)) // Formateado con indentación
-        return archivoJson
-    }
-
-    fun generarArchivoXml(context: Context, carpeta: String): File? {
-        val carpetaTranscripciones = File(context.filesDir, "transcripciones/$carpeta")
-        if (!carpetaTranscripciones.exists()) return null
-
-        val transcripciones = carpetaTranscripciones.listFiles()
-            ?.sortedBy { it.name }
-            ?.mapNotNull { it.readTextOrNull() }
-            ?: return null
-
-        val builder = StringBuilder()
-        builder.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
-        builder.append("<transcripciones carpeta=\"$carpeta\">\n")
-
-        transcripciones.forEach { texto ->
-            val partes = texto.split("→")
-            val fecha = partes.getOrNull(0)?.trim() ?: ""
-            val contenido = partes.getOrNull(1)?.trim() ?: texto
-
-            builder.append("  <transcripcion>\n")
-            builder.append("    <fecha>${escapeXml(fecha)}</fecha>\n")
-            builder.append("    <contenido>${escapeXml(contenido)}</contenido>\n")
-            builder.append("  </transcripcion>\n")
-        }
-
-        builder.append("</transcripciones>")
-
-        val archivoXml = File(context.cacheDir, "transcripciones_$carpeta.xml")
-        archivoXml.writeText(builder.toString())
-        return archivoXml
-    }
-
-    fun escapeXml(input: String): String {
-        return input.replace("&", "&amp;")
-            .replace("<", "&lt;")
-            .replace(">", "&gt;")
-            .replace("\"", "&quot;")
-            .replace("'", "&apos;")
-    }
-
-
-    fun generarArchivoPdf(context: Context, carpeta: String, transcripciones: List<String>): File? {
-        try {
-            if (transcripciones.isEmpty()) return null
-
-            val pdfDocument = android.graphics.pdf.PdfDocument()
-            val paint = android.graphics.Paint()
-            val pageInfo = android.graphics.pdf.PdfDocument.PageInfo.Builder(595, 842, 1).create()
-            val page = pdfDocument.startPage(pageInfo)
-            val canvas = page.canvas
-
-            val titlePaint = android.graphics.Paint().apply {
-                textSize = 18f
-                isFakeBoldText = true
-            }
-
-            var y = 30
-            canvas.drawText("Transcripciones - Carpeta: $carpeta", 20f, y.toFloat(), titlePaint)
-            y += 40
-
-            for ((i, linea) in transcripciones.withIndex()) {
-                val wrappedLines = dividirTextoEnLineas(linea, paint, canvas.width - 40)
-                for (wrappedLine in wrappedLines) {
-                    if (y >= 800) {
-                        pdfDocument.finishPage(page)
-                        val newPageInfo = android.graphics.pdf.PdfDocument.PageInfo.Builder(595, 842, i + 2).create()
-                        val newPage = pdfDocument.startPage(newPageInfo)
-                        canvas.drawText(wrappedLine, 20f, 30f, paint)
-                        y = 50
-                        continue
-                    }
-                    canvas.drawText(wrappedLine, 20f, y.toFloat(), paint)
-                    y += 20
-                }
-            }
-
-            pdfDocument.finishPage(page)
-
-            val carpetaPdf = File(context.filesDir, "exportaciones")
-            if (!carpetaPdf.exists()) carpetaPdf.mkdirs()
-            val archivoPdf = File(carpetaPdf, "transcripciones_${carpeta}_${System.currentTimeMillis()}.pdf")
-            archivoPdf.outputStream().use { pdfDocument.writeTo(it) }
-
-            pdfDocument.close()
-            return archivoPdf
-
-        } catch (e: Exception) {
-            Log.e("Sanivox", "Error generando PDF", e)
-            return null
-        }
-    }
-
-    private fun dividirTextoEnLineas(texto: String, paint: android.graphics.Paint, maxWidth: Int): List<String> {
-        val palabras = texto.split(" ")
-        val lineas = mutableListOf<String>()
-        var lineaActual = ""
-
-        for (palabra in palabras) {
-            val lineaTentativa = if (lineaActual.isEmpty()) palabra else "$lineaActual $palabra"
-            if (paint.measureText(lineaTentativa) <= maxWidth) {
-                lineaActual = lineaTentativa
-            } else {
-                lineas.add(lineaActual)
-                lineaActual = palabra
+                if (bloqueada.value) PantallaBloqueo(onDesbloquear = ::pedirDesbloqueo)
+                else PantallaPrincipal(controlador = this)
             }
         }
 
-        if (lineaActual.isNotEmpty()) lineas.add(lineaActual)
-
-        return lineas
+        permisoMicrofono.value = tienePermiso()
+        if (permisoMicrofono.value) prepararModelo() else solicitarPermiso()
     }
 
-
-    fun compartirArchivo(context: Context, archivo: File, tipoMime: String = "application/json") {
-        val uri = FileProvider.getUriForFile(
-            context,
-            "${context.packageName}.provider",
-            archivo
-        )
-
-        val intent = Intent(Intent.ACTION_SEND).apply {
-            type = tipoMime
-            putExtra(Intent.EXTRA_STREAM, uri)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    override fun onStart() {
+        super.onStart()
+        visible = true
+        leerBloqueo()
+        if (!bloqueo.activado) bloqueada.value = false
+        if (bloqueo.alVolver(SystemClock.elapsedRealtime(), modoVoz.value == ProcesadorVoz.Modo.GRABANDO)) {
+            bloqueada.value = true
         }
-
-        val chooser = Intent.createChooser(intent, "Compartir archivo")
-        context.startActivity(chooser)
-    }
-
-
-
-    private suspend fun apagarKeywordServiceConEspera() {
-        try {
-            withContext(Dispatchers.IO) {
-                keywordService?.stop()
-                keywordService?.shutdown()
-                keywordService = null
-            }
-            Log.d("Sanivox", "keywordService apagado correctamente.")
-        } catch (e: Exception) {
-            Log.e("Sanivox", "Error al apagar keywordService", e)
+        leerAjustes()
+        DarkModeController.darkMode.value = Preferencias.modoOscuro(this)
+        if (!permisoMicrofono.value && tienePermiso()) {
+            permisoMicrofono.value = true
+            prepararModelo()
         }
-
-        // Esperamos 500ms por defecto
-        delay(500)
-
-        // Verificamos si aún sigue ocupado
-        var intentos = 0
-        while (isMicrophoneInUse() && intentos < 10) {
-            Log.d("Sanivox", "Esperando a que se libere el micrófono...")
-            delay(100)
-            intentos++
-        }
-
-        if (isMicrophoneInUse()) {
-            Log.w("Sanivox", "El micrófono sigue ocupado tras esperar.")
-        } else {
-            Log.d("Sanivox", "Micrófono liberado correctamente.")
-        }
-    }
-
-
-    private fun isMicrophoneInUse(): Boolean {
-        return try {
-            val audioManager = getSystemService(AUDIO_SERVICE) as android.media.AudioManager
-            audioManager.isMicrophoneMute // esta llamada puede funcionar como proxy en algunos dispositivos
-            false // asumimos que si no lanza error, está libre
-        } catch (e: Exception) {
-            true // si lanza error, probablemente aún está ocupado
-        }
-    }
-
-
-    private fun copiarModeloDesdeAssets() {
-        val assetManager = assets
-        val outputDir = File(filesDir, "vosk-model-es-0.42")
-
-        if (outputDir.exists()) {
-            Log.i("Sanivox", "Modelo ya existe, no se copia.")
-            return
-        }
-
-        try {
-            copyAssetFolder(assetManager, "vosk-model-es-0.42", outputDir.absolutePath)
-            Log.i("Sanivox", "Modelo copiado correctamente")
-        } catch (e: IOException) {
-            Log.e("Sanivox", "Error al copiar modelo: ${e.message}", e)
-        }
-    }
-
-    @Throws(IOException::class)
-    private fun copyAssetFolder(assetManager: AssetManager, srcFolder: String, destPath: String) {
-        val files = assetManager.list(srcFolder) ?: return
-        val destDir = File(destPath)
-        if (!destDir.exists()) destDir.mkdirs()
-
-        for (file in files) {
-            val srcFilePath = "$srcFolder/$file"
-            val destFilePath = "$destPath/$file"
-            val subFiles = assetManager.list(srcFilePath)
-
-            if (subFiles.isNullOrEmpty()) {
-                assetManager.open(srcFilePath).use { input ->
-                    FileOutputStream(destFilePath).use { output ->
-                        input.copyTo(output)
-                    }
-                }
-            } else {
-                copyAssetFolder(assetManager, srcFilePath, destFilePath)
-            }
-        }
-    }
-
-    fun copiarModeloSiNoExiste() {
-        val modeloNombre = "vosk-model-es-0.42"
-        val destino = File(filesDir, modeloNombre)
-
-        if (destino.exists()) {
-            Log.d("Sanivox", "El modelo ya existe en ${destino.absolutePath}")
-            return
-        }
-
-        val progressDialog = ProgressDialog(this).apply {
-            setMessage("Preparando el modelo de voz...")
-            setCancelable(false)
-            show()
-        }
-
-        Thread {
-            try {
-                val archivos = assets.list(modeloNombre) ?: emptyArray()
-                archivos.forEachIndexed { index, archivo ->
-                    val input = assets.open("$modeloNombre/$archivo")
-                    val outFile = File(destino, archivo)
-                    outFile.parentFile?.mkdirs()
-                    val output = FileOutputStream(outFile)
-
-                    input.copyTo(output)
-
-                    input.close()
-                    output.close()
-                }
-
-                runOnUiThread {
-                    progressDialog.dismiss()
-                    Toast.makeText(this, "Modelo copiado correctamente", Toast.LENGTH_SHORT).show()
-                }
-
-            } catch (e: Exception) {
-                Log.e("Sanivox", "Error copiando el modelo: ${e.message}", e)
-                runOnUiThread {
-                    progressDialog.dismiss()
-                    Toast.makeText(this, "Error al copiar el modelo", Toast.LENGTH_LONG).show()
-                }
-            }
-        }.start()
-    }
-
-
-    fun guardarTranscripcion(texto: String) {
-        val carpeta = File(filesDir, "transcripciones/$carpetaActual")
-        if (!carpeta.exists()) carpeta.mkdirs()
-        File(carpeta, "${System.currentTimeMillis()}.txt").writeText(texto)
-    }
-
-    fun leerTranscripciones(filtro: String? = null): List<String> {
-        val carpeta = File(filesDir, "transcripciones/$carpetaActual")
-        if (!carpeta.exists()) return emptyList()
-        return carpeta.listFiles()?.sortedBy { it.name }
-            ?.mapNotNull { it.readTextOrNull() }
-            ?.filter { filtro.isNullOrBlank() || it.contains(filtro, ignoreCase = true) }
-            ?: emptyList()
-    }
-
-    private fun File.readTextOrNull(): String? = try { readText() } catch (e: Exception) { null }
-
-    fun borrarTranscripciones() {
-        val carpeta = File(filesDir, "transcripciones/$carpetaActual")
-        carpeta.listFiles()?.forEach { it.delete() }
-    }
-
-    fun extraerTextoReconocido(json: String): String {
-        return try {
-            val obj = JSONObject(json)
-            when {
-                obj.has("text") -> obj.getString("text")
-                obj.has("partial") -> obj.getString("partial")
-                else -> ""
-            }
-        } catch (e: Exception) {
-            Log.e("Sanivox", "Error al parsear JSON: $json", e)
-            ""
-        }
-    }
-
-
-    fun obtenerCarpetas(): List<String> {
-        val base = File(filesDir, "transcripciones")
-        if (!base.exists()) base.mkdirs()
-        return base.list()?.toList() ?: listOf()
-    }
-
-    fun crearCarpeta(nombre: String): Boolean {
-        val nueva = File(filesDir, "transcripciones/$nombre")
-        return if (!nueva.exists()) nueva.mkdirs() else false
-    }
-
-    fun renombrarCarpeta(viejoNombre: String, nuevoNombre: String): Boolean {
-        val base = File(filesDir, "transcripciones")
-        val origen = File(base, viejoNombre)
-        val destino = File(base, nuevoNombre)
-        return origen.exists() && !destino.exists() && origen.renameTo(destino)
-    }
-
-    fun borrarCarpeta(nombre: String): Boolean {
-        val carpeta = File(filesDir, "transcripciones/$nombre")
-        return carpeta.exists() && carpeta.deleteRecursively()
-    }
-
-    fun cambiarCarpeta(nombre: String) {
-        carpetaActual = nombre
-    }
-
-    fun eliminarTranscripcion(texto: String) {
-        val carpeta = File(filesDir, "transcripciones/$carpetaActual")
-        if (!carpeta.exists()) return
-
-        carpeta.listFiles()?.forEach { archivo ->
-            if (archivo.readTextOrNull() == texto) {
-                archivo.delete()
-            }
+        when {
+            palabrasClaveActivas.value && modoVoz.value == ProcesadorVoz.Modo.INACTIVO -> iniciarEscucha()
+            !palabrasClaveActivas.value && modoVoz.value == ProcesadorVoz.Modo.ESCUCHANDO -> pararServicio()
         }
     }
 
     override fun onResume() {
         super.onResume()
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) ocultarContenido(false)
+        if (bloqueada.value) pedirDesbloqueo()
+    }
 
-        DarkModeController.darkMode.value = obtenerPreferencia(this, "modo_oscuro", false)
+    override fun onPause() {
+        super.onPause()
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) ocultarContenido(true)
+    }
 
-        if (obtenerPreferencia(this, "palabra_clave_activa", true)) {
-            if (keywordService == null && speechService == null) {
-                inicializarKeywordRecognizer()
-                escucharPalabraClave {
-                    Log.d("Sanivox", "Reconocimiento por palabra clave reactivado tras volver de ajustes")
-                }
-            } else {
-                Log.w("Sanivox", "No se inicia keywordService: ya hay servicios activos")
-            }
-        } else {
-            lifecycleScope.launch {
-                try {
-                    keywordService?.stop()
-                    keywordService?.shutdown()
-                    keywordService = null
-                    Log.d("Sanivox", "keywordService apagado correctamente desde onResume")
-                } catch (e: Exception) {
-                    Log.e("Sanivox", "Error al apagar keywordService desde onResume", e)
-                }
-            }
+    override fun onTopResumedActivityChanged(isTopResumedActivity: Boolean) {
+        super.onTopResumedActivityChanged(isTopResumedActivity)
+        ocultarContenido(!isTopResumedActivity)
+    }
+
+    /**
+     * FLAG_SECURE solo tapa las capturas. Al abrir recientes Android sigue mostrando la app en vivo
+     * unos instantes, así que con el bloqueo activado se ocultan también sus ventanas y diálogos.
+     */
+    private fun ocultarContenido(ocultar: Boolean) {
+        val alfa = if (ocultar && bloqueo.activado) 0f else 1f
+        // En la ventana principal se oculta lo de dentro y no la raíz: es opaca, y si la raíz se hace
+        // transparente no se repinta y se queda la última imagen.
+        findViewById<View>(android.R.id.content).alpha = alfa
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            WindowInspector.getGlobalWindowViews().filter { it !== window.decorView }.forEach { it.alpha = alfa }
         }
     }
 
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun SettingsScreen(
-    context: Context,
-    onBack: () -> Unit
-) {
-    val darkMode = remember { mutableStateOf(obtenerPreferencia(context, "modo_oscuro")) }
-    val keywordEnabled = remember { mutableStateOf(obtenerPreferencia(context, "palabra_clave_activa", true)) }
-    val palabraClave = remember { mutableStateOf(obtenerString(context, "palabra_clave", "dakota")) }
-
-    val backgroundColor = MaterialTheme.colorScheme.background
-    val textColor = MaterialTheme.colorScheme.onBackground
-
-    Surface(color = backgroundColor, modifier = Modifier.fillMaxSize()) {
-        Column(modifier = Modifier.padding(16.dp)) {
-            Text("Ajustes", style = MaterialTheme.typography.headlineSmall, color = textColor)
-
-            Spacer(Modifier.height(16.dp))
-
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Modo oscuro", Modifier.weight(1f), color = textColor)
-                Switch(
-                    checked = darkMode.value,
-                    onCheckedChange = {
-                        darkMode.value = it
-                        guardarPreferencia(context, "modo_oscuro", it)
-                        DarkModeController.darkMode.value = it
-                    }
-                )
-            }
-
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Activar palabra clave", Modifier.weight(1f), color = textColor)
-                Switch(
-                    checked = keywordEnabled.value,
-                    onCheckedChange = {
-                        keywordEnabled.value = it
-                        guardarPreferencia(context, "palabra_clave_activa", it)
-
-                        if (context is MainActivity) {
-                            context.lifecycleScope.launch {
-                                context.keywordService?.stop()
-                                context.keywordService?.shutdown()
-                                context.keywordService = null
-                                if (it) {
-                                    context.inicializarKeywordRecognizer()
-                                    context.escucharPalabraClave {
-                                        context.iniciarTranscripcion {}
-                                    }
-                                }
-                            }
-                        }
-                    }
-                )
-            }
-
-            Spacer(Modifier.height(12.dp))
-
-            OutlinedTextField(
-                value = palabraClave.value,
-                onValueChange = {
-                    palabraClave.value = it
-                    guardarString(context, "palabra_clave", it)
-
-                    if (context is MainActivity) {
-                        context.lifecycleScope.launch {
-                            context.keywordService?.stop()
-                            context.keywordService?.shutdown()
-                            context.keywordService = null
-                            context.inicializarKeywordRecognizer()
-                            context.escucharPalabraClave {
-                                context.iniciarTranscripcion {}
-                            }
-                        }
-                    }
-                },
-                label = { Text("Palabra clave personalizada") },
-                singleLine = true,
-                textStyle = MaterialTheme.typography.bodyLarge.copy(
-                    color = MaterialTheme.colorScheme.onBackground
-                ),
-                colors = TextFieldDefaults.outlinedTextFieldColors(
-                    focusedBorderColor = MaterialTheme.colorScheme.primary,
-                    unfocusedBorderColor = MaterialTheme.colorScheme.outline,
-                    cursorColor = MaterialTheme.colorScheme.primary,
-                    focusedLabelColor = MaterialTheme.colorScheme.primary,
-                    unfocusedLabelColor = MaterialTheme.colorScheme.onBackground
-                )
-            )
-
-            Spacer(Modifier.height(16.dp))
-
-            Button(onClick = onBack, modifier = Modifier.align(Alignment.End)) {
-                Text("Volver")
-            }
-        }
-    }
-}
-
-
-
-
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
-fun TranscriptionScreen(
-    modifier: Modifier = Modifier,
-    onOpenSettings: () -> Unit = {}
-) {
-    val context = LocalContext.current as MainActivity
-    val transcripciones = remember { mutableStateListOf<String>() }
-    var filtroBusqueda by remember { mutableStateOf("") }
-    var carpetaActual by remember { mutableStateOf(context.carpetaActual) }
-    var carpetas by remember { mutableStateOf(context.obtenerCarpetas()) }
-
-    val transcripcionActiva = context.transcripcionActiva
-    val transcripcionesSeleccionadas = remember { mutableStateListOf<String>() }
-    var modoSeleccion by remember { mutableStateOf(false) }
-
-    // Estados para menús
-    var menuCarpetaExpandido by remember { mutableStateOf(false) }
-    var menuOpcionesExpandido by remember { mutableStateOf(false) }
-    var mostrarDialogoCrear by remember { mutableStateOf(false) }
-    var mostrarDialogoRenombrar by remember { mutableStateOf(false) }
-    var mostrarDialogoBorrar by remember { mutableStateOf(false) }
-    var menuCompartirExpandido by remember { mutableStateOf(false) }
-    var menuBorrarExpandido by remember { mutableStateOf(false) }
-
-    var nombreNuevaCarpeta by remember { mutableStateOf("") }
-    var nuevoNombreCarpeta by remember { mutableStateOf("") }
-
-    context.actualizarTranscripciones = {
-        transcripciones.clear()
-        transcripciones.addAll(context.leerTranscripciones(filtroBusqueda))
-    }
-
-    BackHandler(enabled = modoSeleccion) {
-        transcripcionesSeleccionadas.clear()
-        modoSeleccion = false
-    }
-
-    LaunchedEffect(carpetaActual) {
-        context.cambiarCarpeta(carpetaActual)
-        transcripciones.clear()
-        transcripciones.addAll(context.leerTranscripciones(filtroBusqueda))
-    }
-
-    Column(modifier = modifier.fillMaxSize().padding(16.dp)) {
-
-        // Cabecera con grabacion,carpeta y ajustes
-        if (transcripcionActiva.value) {
-            val alphaAnim by animateFloatAsState(
-                targetValue = 1f,
-                animationSpec = infiniteRepeatable(
-                    animation = tween(durationMillis = 1000, easing = FastOutSlowInEasing),
-                    repeatMode = RepeatMode.Reverse
-                ), label = ""
-            )
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 4.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    "● Grabando...",
-                    color = Color.Red,
-                    fontWeight = FontWeight.Bold,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.alpha(alphaAnim)
-                )
-            }
-        }
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(bottom = 4.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Carpeta activa:", style = MaterialTheme.typography.labelLarge)
-                    Spacer(Modifier.width(8.dp))
-                }
-                Spacer(Modifier.height(4.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Button(onClick = { menuCarpetaExpandido = true }) {
-                        Text(carpetaActual)
-                    }
-                    Spacer(Modifier.width(8.dp))
-                    Box {
-                        IconButton(onClick = { menuOpcionesExpandido = true }) {
-                            Icon(Icons.Default.MoreVert, contentDescription = "Más opciones")
-                        }
-                        DropdownMenu(
-                            expanded = menuOpcionesExpandido,
-                            onDismissRequest = { menuOpcionesExpandido = false }
-                        ) {
-                            DropdownMenuItem(
-                                text = { Text("Nueva carpeta") },
-                                onClick = {
-                                    mostrarDialogoCrear = true
-                                    menuOpcionesExpandido = false
-                                }
-                            )
-                            DropdownMenuItem(
-                                text = { Text("Renombrar carpeta") },
-                                onClick = {
-                                    mostrarDialogoRenombrar = true
-                                    menuOpcionesExpandido = false
-                                }
-                            )
-                            DropdownMenuItem(
-                                text = { Text("Eliminar carpeta") },
-                                onClick = {
-                                    mostrarDialogoBorrar = true
-                                    menuOpcionesExpandido = false
-                                }
-                            )
-                        }
-                    }
-                }
-                DropdownMenu(
-                    expanded = menuCarpetaExpandido,
-                    onDismissRequest = { menuCarpetaExpandido = false }
-                ) {
-                    carpetas.forEach { nombre ->
-                        DropdownMenuItem(
-                            text = { Text(nombre) },
-                            onClick = {
-                                carpetaActual = nombre
-                                menuCarpetaExpandido = false
-                            }
-                        )
-                    }
-                }
-            }
-
-            val activity = LocalContext.current
-            IconButton(onClick = {
-                val intent = android.content.Intent(activity, SettingsActivity::class.java)
-                activity.startActivity(intent)
-            }) {
-                Icon(Icons.Default.Settings, contentDescription = "Ajustes")
-            }
-        }
-
-        Spacer(Modifier.height(12.dp))
-
-        // CAMPO DE BÚSQUEDA
-        OutlinedTextField(
-            value = filtroBusqueda,
-            onValueChange = {
-                filtroBusqueda = it
-                transcripciones.clear()
-                transcripciones.addAll(context.leerTranscripciones(filtroBusqueda))
-            },
-            label = { Text("Buscar...") },
-            modifier = Modifier.fillMaxWidth()
-        )
-
-        Spacer(Modifier.height(12.dp))
-        Text("Historial de Transcripciones", style = MaterialTheme.typography.headlineSmall)
-
-        // LISTADO DE TRANSCRIPCIONES
-        Column(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            if (transcripciones.isEmpty()) {
-                Text("Esperando transcripción...", style = MaterialTheme.typography.bodyLarge)
-            } else {
-                transcripciones.forEach { linea ->
-                    val seleccionada = transcripcionesSeleccionadas.contains(linea)
-                    Card(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .combinedClickable(
-                                onClick = {
-                                    if (modoSeleccion) {
-                                        if (seleccionada) transcripcionesSeleccionadas.remove(linea)
-                                        else transcripcionesSeleccionadas.add(linea)
-                                    }
-                                },
-                                onLongClick = {
-                                    modoSeleccion = true
-                                    transcripcionesSeleccionadas.add(linea)
-                                }
-                            ),
-                        colors = CardDefaults.cardColors(
-                            containerColor = if (seleccionada)
-                                MaterialTheme.colorScheme.primary.copy(alpha = 0.3f)
-                            else MaterialTheme.colorScheme.primary.copy(alpha = 0.1f)
-                        )
-                    ) {
-                        Column(Modifier.padding(12.dp)) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                if (seleccionada) {
-                                    Icon(Icons.Default.Check, contentDescription = null)
-                                    Spacer(Modifier.width(8.dp))
-                                }
-                                Text(linea.substringAfter("→").trim())
-                            }
-                            Spacer(Modifier.height(6.dp))
-                            Text(
-                                linea.substringBefore("→").trim(),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        Spacer(Modifier.height(12.dp))
-
-        // NUEVA FILA: BOTONES BORRAR Y COMPARTIR
-        Row(
-            Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceEvenly
-        ) {
-            // NUEVA FILA: BOTONES COMPARTIR Y BORRAR (INTERCAMBIADOS)
-            Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceEvenly
-            ) {
-                // Botón Compartir (izquierda)
-                Box {
-                    Button(onClick = { menuCompartirExpandido = true }) {
-                        Text("Compartir")
-                    }
-                    DropdownMenu(
-                        expanded = menuCompartirExpandido,
-                        onDismissRequest = { menuCompartirExpandido = false }
-                    ) {
-                        DropdownMenuItem(text = { Text("Exportar JSON") }, onClick = {
-                            val file = context.generarArchivoJson(context, carpetaActual)
-                            if (file != null) {
-                                context.compartirArchivo(context, file, "application/json")
-                            }
-                            menuCompartirExpandido = false
-                        })
-                        DropdownMenuItem(text = { Text("Exportar XML") }, onClick = {
-                            val file = context.generarArchivoXml(context, carpetaActual)
-                            if (file != null) {
-                                context.compartirArchivo(context, file, "application/xml")
-                            }
-                            menuCompartirExpandido = false
-                        })
-                        DropdownMenuItem(text = { Text("Exportar PDF") }, onClick = {
-                            val seleccionadas =
-                                transcripcionesSeleccionadas.ifEmpty { transcripciones }.toList()
-                            val file =
-                                context.generarArchivoPdf(context, carpetaActual, seleccionadas)
-                            if (file != null) {
-                                context.compartirArchivo(context, file, "application/pdf")
-                            }
-                            menuCompartirExpandido = false
-                        })
-                    }
-                }
-
-                // Botón Borrar (derecha)
-                Box {
-                    Button(onClick = { menuBorrarExpandido = true }) {
-                        Text("Borrar")
-                    }
-                    DropdownMenu(
-                        expanded = menuBorrarExpandido,
-                        onDismissRequest = { menuBorrarExpandido = false }
-                    ) {
-                        DropdownMenuItem(
-                            text = { Text("Borrar todas") },
-                            onClick = {
-                                context.borrarTranscripciones()
-                                transcripciones.clear()
-                                transcripcionesSeleccionadas.clear()
-                                modoSeleccion = false
-                                menuBorrarExpandido = false
-                            }
-                        )
-                        DropdownMenuItem(
-                            text = { Text("Borrar seleccionadas") },
-                            onClick = {
-                                transcripcionesSeleccionadas.forEach {
-                                    context.eliminarTranscripcion(it)
-                                    transcripciones.remove(it)
-                                }
-                                transcripcionesSeleccionadas.clear()
-                                modoSeleccion = false
-                                menuBorrarExpandido = false
-                            }
-                        )
-                    }
-                }
-            }
-        }
-
-            Spacer(Modifier.height(8.dp))
-
-        // FILA FINAL: Iniciar y Detener
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(
-                onClick = {
-                    context.cambiarCarpeta(carpetaActual)
-                    context.iniciarTranscripcion {
-                        transcripciones.clear()
-                        transcripciones.addAll(context.leerTranscripciones(filtroBusqueda))
-                    }
-                },
-                modifier = Modifier.weight(1f)
-            ) {
-                Text("Iniciar")
-            }
-
-            Button(
-                onClick = { context.detenerTranscripcion() },
-                modifier = Modifier.weight(1f)
-            ) {
-                Text("Detener")
-            }
+    private fun leerBloqueo() {
+        val activado = Preferencias.bloqueo(this)
+        val protegido = getSystemService(KeyguardManager::class.java).isDeviceSecure
+        bloqueo.configurar(activado, protegido)
+        // Oculta el contenido en la vista de recientes y en las capturas de pantalla.
+        if (bloqueo.activado) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        else window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        if (activado && !protegido) {
+            Preferencias.guardar(this, Preferencias.BLOQUEO, false)
+            avisar("Bloqueo desactivado: el móvil no tiene PIN ni huella")
         }
     }
 
-    // Diálogos
-    if (mostrarDialogoCrear) {
-        DialogCrearCarpeta(
-            nombreNuevaCarpeta,
-            onNombreChange = { nombreNuevaCarpeta = it },
-            onConfirmar = {
-                if (nombreNuevaCarpeta.isNotBlank()) {
-                    context.crearCarpeta(nombreNuevaCarpeta)
-                    carpetas = context.obtenerCarpetas()
-                    carpetaActual = nombreNuevaCarpeta
-                    context.cambiarCarpeta(nombreNuevaCarpeta)
-                    transcripciones.clear()
-                    transcripciones.addAll(context.leerTranscripciones(filtroBusqueda))
-                    nombreNuevaCarpeta = ""
-                    mostrarDialogoCrear = false
-                }
-            },
-            onCancelar = { mostrarDialogoCrear = false }
+    fun pedirDesbloqueo() {
+        if (pidiendoDesbloqueo) return
+        pidiendoDesbloqueo = true
+        dialogoDesbloqueo.authenticate(
+            BiometricPrompt.PromptInfo.Builder()
+                .setTitle("Desbloquear Sanivox")
+                .setSubtitle("Usa la huella, la cara o el bloqueo de pantalla del dispositivo")
+                .setAllowedAuthenticators(BIOMETRIC_WEAK or DEVICE_CREDENTIAL)
+                .build()
         )
     }
 
-    if (mostrarDialogoRenombrar) {
-        DialogRenombrarCarpeta(
-            nuevoNombreCarpeta,
-            onNombreChange = { nuevoNombreCarpeta = it },
-            onConfirmar = {
-                if (nuevoNombreCarpeta.isNotBlank()) {
-                    context.renombrarCarpeta(carpetaActual, nuevoNombreCarpeta)
-                    carpetaActual = nuevoNombreCarpeta
-                    carpetas = context.obtenerCarpetas()
-                    context.cambiarCarpeta(nuevoNombreCarpeta)
-                    transcripciones.clear()
-                    transcripciones.addAll(context.leerTranscripciones(filtroBusqueda))
-                    mostrarDialogoRenombrar = false
+    override fun onStop() {
+        super.onStop()
+        visible = false
+        // Con el diálogo de desbloqueo abierto la app también pasa por onStop; no cuenta como salida.
+        if (!bloqueada.value) bloqueo.alSalir(SystemClock.elapsedRealtime())
+        // En segundo plano Android solo entrega silencio al micrófono, así que se para aquí.
+        if (modoVoz.value == ProcesadorVoz.Modo.GRABANDO) avisar("Grabación detenida al salir de Sanivox")
+        if (modoVoz.value != ProcesadorVoz.Modo.INACTIVO) pararServicio()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        try {
+            speechService?.stop()
+            speechService?.shutdown()
+        } catch (e: Exception) {
+            Log.w(TAG, "Error liberando el micrófono", e)
+        }
+        speechService = null
+        recognizer?.close()
+        recognizer = null
+        tono?.release()
+        // El modelo no se libera: ModeloVosk lo conserva si la Activity se recrea.
+    }
+
+    private fun activarStrictModeEnDepuracion() {
+        if (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE == 0) return
+        StrictMode.setThreadPolicy(StrictMode.ThreadPolicy.Builder().detectAll().penaltyLog().build())
+    }
+
+    private fun tienePermiso() =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
+    fun solicitarPermiso() = solicitudPermiso.launch(Manifest.permission.RECORD_AUDIO)
+
+    fun abrirAjustesDelSistema() {
+        startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)))
+    }
+
+    private var trabajoModelo: Job? = null
+
+    fun prepararModelo() {
+        if (estadoModelo.value == EstadoModelo.Listo || trabajoModelo?.isActive == true) return
+        trabajoModelo = lifecycleScope.launch {
+            try {
+                estadoModelo.value = EstadoModelo.Preparando(0f)
+                val modelo = ModeloVosk.preparar(this@MainActivity) { progreso ->
+                    lifecycleScope.launch { estadoModelo.value = EstadoModelo.Preparando(progreso) }
                 }
-            },
-            onCancelar = { mostrarDialogoRenombrar = false }
-        )
-    }
-
-    if (mostrarDialogoBorrar) {
-        DialogEliminarCarpeta(
-            carpetaActual,
-            onConfirmar = {
-                context.borrarCarpeta(carpetaActual)
-                carpetas = context.obtenerCarpetas()
-                carpetaActual = carpetas.firstOrNull() ?: "General"
-                context.cambiarCarpeta(carpetaActual)
-                transcripciones.clear()
-                transcripciones.addAll(context.leerTranscripciones(filtroBusqueda))
-                mostrarDialogoBorrar = false
-            },
-            onCancelar = { mostrarDialogoBorrar = false }
-        )
-    }
-}
-
-@Composable
-private fun DialogCrearCarpeta(
-    nombre: String,
-    onNombreChange: (String) -> Unit,
-    onConfirmar: () -> Unit,
-    onCancelar: () -> Unit
-) {
-    AlertDialog(
-        onDismissRequest = onCancelar,
-        confirmButton = {
-            Button(onClick = onConfirmar) { Text("Crear") }
-        },
-        dismissButton = {
-            Button(onClick = onCancelar) { Text("Cancelar") }
-        },
-        title = { Text("Nueva carpeta") },
-        text = {
-            OutlinedTextField(
-                value = nombre,
-                onValueChange = onNombreChange,
-                label = { Text("Nombre de la carpeta") }
-            )
-        }
-    )
-}
-
-@Composable
-private fun DialogRenombrarCarpeta(
-    nuevoNombre: String,
-    onNombreChange: (String) -> Unit,
-    onConfirmar: () -> Unit,
-    onCancelar: () -> Unit
-) {
-    AlertDialog(
-        onDismissRequest = onCancelar,
-        confirmButton = {
-            Button(onClick = onConfirmar) { Text("Renombrar") }
-        },
-        dismissButton = {
-            Button(onClick = onCancelar) { Text("Cancelar") }
-        },
-        title = { Text("Renombrar carpeta") },
-        text = {
-            OutlinedTextField(
-                value = nuevoNombre,
-                onValueChange = onNombreChange,
-                label = { Text("Nuevo nombre") }
-            )
-        }
-    )
-}
-
-@Composable
-private fun DialogEliminarCarpeta(
-    carpeta: String,
-    onConfirmar: () -> Unit,
-    onCancelar: () -> Unit
-) {
-    AlertDialog(
-        onDismissRequest = onCancelar,
-        confirmButton = {
-            Button(onClick = onConfirmar) { Text("Eliminar") }
-        },
-        dismissButton = {
-            Button(onClick = onCancelar) { Text("Cancelar") }
-        },
-        title = { Text("Eliminar carpeta") },
-        text = {
-            Text("¿Seguro que deseas eliminar la carpeta '$carpeta'? Esta acción no se puede deshacer.")
-        }
-    )
-}
-
-
-
-@Composable
-fun TranscripcionCard(texto: String) {
-    val partes = texto.split("→")
-    val fecha = partes.getOrNull(0)?.trim() ?: "Sin fecha"
-    val contenido = partes.getOrNull(1)?.trim() ?: texto
-
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.1f)),
-        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
-    ) {
-        Column(modifier = Modifier.padding(12.dp)) {
-            Text(text = contenido, style = MaterialTheme.typography.bodyLarge)
-            Spacer(modifier = Modifier.height(6.dp))
-            Text(
-                text = fecha,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
-            )
+                estadoModelo.value = EstadoModelo.Cargando
+                recognizer = withContext(Dispatchers.IO) { Recognizer(modelo, ModeloVosk.FRECUENCIA_MUESTREO) }
+                nombreModelo.value = ModeloVosk.nombreCargado
+                estadoModelo.value = EstadoModelo.Listo
+                if (visible && palabrasClaveActivas.value) iniciarEscucha()
+            } catch (e: Throwable) {
+                Log.e(TAG, "Error preparando el modelo", e)
+                val mensaje = if (e is IOException && !e.message.isNullOrBlank()) e.message!!
+                else "Error inesperado al cargar el modelo de voz"
+                estadoModelo.value = EstadoModelo.Error(mensaje)
+            }
         }
     }
-}
 
-@Preview(showBackground = true)
-@Composable
-fun PreviewTranscriptionScreen() {
-    SanivoxTheme {
-        TranscriptionScreen()
+    fun reintentarModelo() {
+        if (trabajoModelo?.isActive == true) return
+        lifecycleScope.launch {
+            recognizer?.close()
+            recognizer = null
+            ModeloVosk.borrarCopia(this@MainActivity)
+            estadoModelo.value = EstadoModelo.Preparando(0f)
+            prepararModelo()
+        }
+    }
+
+    private fun leerAjustes() {
+        palabrasClaveActivas.value = Preferencias.palabrasClaveActivas(this)
+        palabraInicio.value = Preferencias.palabraInicio(this)
+        palabraFin.value = Preferencias.palabraFin(this)
+        procesador.palabrasClaveActivas = palabrasClaveActivas.value
+        procesador.palabraInicio = palabraInicio.value
+        procesador.palabraFin = palabraFin.value
+    }
+
+    private fun arrancarServicio(): Boolean {
+        val rec = recognizer ?: return false
+        if (escuchando) return true
+        return try {
+            val servicio = speechService ?: SpeechService(rec, ModeloVosk.FRECUENCIA_MUESTREO).also { speechService = it }
+            escuchando = servicio.startListening(oyente)
+            escuchando
+        } catch (e: IOException) {
+            // AudioRecord falla si otra app tiene el micrófono.
+            avisar("No se puede acceder al micrófono. Comprueba que no lo esté usando otra aplicación.")
+            speechService = null
+            false
+        }
+    }
+
+    /** Tras stop(), Vosk entrega el último enunciado en onFinalResult y ahí se ejecuta [despues]. */
+    private fun pararServicio(despues: (() -> Unit)? = null) {
+        val servicio = speechService
+        if (!escuchando || servicio == null) {
+            finalizarParada()
+            despues?.invoke()
+            return
+        }
+        accionTrasParar = despues
+        lifecycleScope.launch {
+            val parado = withContext(Dispatchers.IO) {
+                try { servicio.stop() } catch (e: Exception) { false }
+            }
+            if (!parado) {
+                finalizarParada()
+                accionTrasParar?.invoke()
+                accionTrasParar = null
+            }
+        }
+    }
+
+    private fun finalizarParada() {
+        escuchando = false
+        procesador.detener()
+        actualizarModo()
+    }
+
+    /** Escucha sin grabar hasta oír la palabra de inicio. Con la app bloqueada el micrófono no se abre. */
+    fun iniciarEscucha() {
+        if (bloqueada.value) return
+        if (estadoModelo.value != EstadoModelo.Listo || !permisoMicrofono.value || !palabrasClaveActivas.value) return
+        if (modoVoz.value != ProcesadorVoz.Modo.INACTIVO) return
+        if (arrancarServicio()) {
+            procesador.empezarEscucha()
+            actualizarModo()
+        }
+    }
+
+    fun iniciarTranscripcion() {
+        when {
+            bloqueada.value -> return
+            !permisoMicrofono.value -> { solicitarPermiso(); return }
+            estadoModelo.value != EstadoModelo.Listo -> { avisar("El modelo de voz todavía se está preparando"); return }
+            modoVoz.value == ProcesadorVoz.Modo.GRABANDO -> return
+        }
+        if (arrancarServicio()) {
+            procesador.iniciarManual()
+            actualizarModo()
+            pitido()
+        }
+    }
+
+    /** Guarda lo último dicho y, si están activas, vuelve a esperar la palabra clave. */
+    fun detenerTranscripcion() {
+        if (modoVoz.value != ProcesadorVoz.Modo.GRABANDO) return
+        pararServicio {
+            if (visible && palabrasClaveActivas.value) iniciarEscucha()
+        }
+    }
+
+    private val oyente = object : RecognitionListener {
+        // Vosk llama a estos métodos desde el hilo principal.
+        override fun onPartialResult(hypothesis: String?) {
+            aplicar(procesador.parcial(extraerTexto(hypothesis, "partial")))
+        }
+
+        override fun onResult(hypothesis: String?) {
+            aplicar(procesador.enunciado(extraerTexto(hypothesis, "text")))
+        }
+
+        override fun onFinalResult(hypothesis: String?) {
+            aplicar(procesador.enunciado(extraerTexto(hypothesis, "text")))
+            finalizarParada()
+            accionTrasParar?.invoke()
+            accionTrasParar = null
+        }
+
+        override fun onError(exception: Exception?) {
+            Log.e(TAG, "Error de reconocimiento", exception)
+            avisar("Error en el reconocimiento de voz: ${exception?.message ?: "desconocido"}")
+            pararServicio()
+        }
+
+        override fun onTimeout() {
+            pararServicio()
+        }
+    }
+
+    private fun aplicar(eventos: List<ProcesadorVoz.Evento>) {
+        for (evento in eventos) when (evento) {
+            ProcesadorVoz.Evento.Inicio -> pitido()
+            ProcesadorVoz.Evento.Fin -> pitido()
+            is ProcesadorVoz.Evento.Texto -> guardarTranscripcion(evento.texto)
+        }
+        actualizarModo()
+    }
+
+    private fun actualizarModo() {
+        modoVoz.value = procesador.modo
+        val grabando = procesador.modo == ProcesadorVoz.Modo.GRABANDO
+        transcripcionActiva.value = grabando
+        // Pantalla encendida mientras se graba.
+        if (grabando) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    }
+
+    private fun guardarTranscripcion(texto: String) {
+        val carpeta = carpetaActual.value
+        lifecycleScope.launch {
+            try {
+                withContext(Dispatchers.IO) { almacen.guardar(carpeta, texto) }
+                versionDatos.intValue++
+            } catch (e: IOException) {
+                avisar("No se pudo guardar la transcripción: ${e.message}")
+            }
+        }
+    }
+
+    private fun extraerTexto(json: String?, campo: String): String = try {
+        if (json.isNullOrBlank()) "" else JSONObject(json).optString(campo, "")
+    } catch (e: Exception) {
+        ""
+    }
+
+    private fun pitido() {
+        try { tono?.startTone(ToneGenerator.TONE_PROP_BEEP, 120) } catch (_: RuntimeException) { }
+    }
+
+    fun refrescarCarpetas() {
+        carpetas.value = almacen.carpetas()
+    }
+
+    fun cambiarCarpeta(nombre: String) {
+        if (modoVoz.value == ProcesadorVoz.Modo.GRABANDO) {
+            avisar("Detén la grabación antes de cambiar de carpeta")
+            return
+        }
+        carpetaActual.value = nombre
+    }
+
+    fun crearCarpeta(nombre: String): String? {
+        val error = almacen.crearCarpeta(nombre)
+        if (error == null) {
+            refrescarCarpetas()
+            cambiarCarpeta(nombre.trim())
+        }
+        return error
+    }
+
+    fun renombrarCarpeta(nuevo: String): String? {
+        val actual = carpetaActual.value
+        val error = almacen.renombrarCarpeta(actual, nuevo)
+        if (error == null) {
+            val n = nuevo.trim()
+            if (carpetaPredeterminada.value == actual) establecerPredeterminada(n)
+            carpetaActual.value = n
+            refrescarCarpetas()
+        }
+        return error
+    }
+
+    fun borrarCarpetaActual(): String? {
+        if (modoVoz.value == ProcesadorVoz.Modo.GRABANDO) return "Detén la grabación antes de eliminar la carpeta"
+        val nombre = carpetaActual.value
+        val error = almacen.borrarCarpeta(nombre)
+        if (error == null) {
+            if (carpetaPredeterminada.value == nombre) establecerPredeterminada(AlmacenTranscripciones.CARPETA_GENERAL)
+            carpetaActual.value = carpetaPredeterminada.value
+            refrescarCarpetas()
+            versionDatos.intValue++
+        }
+        return error
+    }
+
+    fun establecerPredeterminada(nombre: String) {
+        carpetaPredeterminada.value = nombre
+        Preferencias.guardar(this, Preferencias.CARPETA_PREDETERMINADA, nombre)
+    }
+
+    suspend fun leerTranscripciones(filtro: String?, dia: Long?): List<Transcripcion> =
+        withContext(Dispatchers.IO) { almacen.leer(carpetaActual.value, filtro, dia) }
+
+    fun borrarTranscripciones(lista: Collection<Transcripcion>) {
+        aPapelera { almacen.borrar(lista) }
+    }
+
+    private fun aPapelera(borrar: () -> List<Eliminada>) {
+        lifecycleScope.launch {
+            val enviadas = try {
+                withContext(Dispatchers.IO) { borrar() }
+            } catch (e: IOException) {
+                avisar(e.message ?: "No se pudo borrar")
+                emptyList()
+            }
+            versionDatos.intValue++
+            if (enviadas.isEmpty()) return@launch
+            val n = enviadas.size
+            val resultado = avisos.showSnackbar(
+                if (n == 1) "1 transcripción enviada a la papelera" else "$n transcripciones enviadas a la papelera",
+                actionLabel = "Deshacer",
+                duration = SnackbarDuration.Long
+            )
+            if (resultado == SnackbarResult.ActionPerformed) restaurar(enviadas)
+        }
+    }
+
+    suspend fun leerPapelera(): List<Eliminada> = withContext(Dispatchers.IO) { almacen.papelera() }
+
+    fun restaurar(lista: Collection<Eliminada>) {
+        lifecycleScope.launch {
+            val n = try {
+                withContext(Dispatchers.IO) { almacen.restaurar(lista) }
+            } catch (e: IOException) {
+                avisar(e.message ?: "No se pudo restaurar")
+                0
+            }
+            refrescarCarpetas()
+            versionDatos.intValue++
+            if (n > 0) avisos.showSnackbar(if (n == 1) "1 transcripción restaurada" else "$n transcripciones restauradas")
+        }
+    }
+
+    fun eliminarDefinitivamente(lista: Collection<Eliminada>) {
+        lifecycleScope.launch {
+            withContext(Dispatchers.IO) { almacen.eliminarDefinitivamente(lista) }
+            versionDatos.intValue++
+        }
+    }
+
+    fun vaciarPapelera() {
+        lifecycleScope.launch {
+            withContext(Dispatchers.IO) { almacen.vaciarPapelera() }
+            versionDatos.intValue++
+        }
+    }
+
+    fun moverTranscripciones(lista: Collection<Transcripcion>, destino: String) {
+        lifecycleScope.launch {
+            try {
+                val n = withContext(Dispatchers.IO) { almacen.mover(lista, destino) }
+                versionDatos.intValue++
+                avisar(if (n == 1) "1 transcripción guardada en «$destino»" else "$n transcripciones guardadas en «$destino»")
+            } catch (e: IOException) {
+                versionDatos.intValue++
+                avisar(e.message ?: "No se pudieron mover las transcripciones")
+            }
+        }
+    }
+
+    fun editarTranscripcion(t: Transcripcion, texto: String) {
+        lifecycleScope.launch {
+            try {
+                withContext(Dispatchers.IO) { almacen.editar(t, texto) }
+                avisar("Transcripción corregida. El texto original se conserva.")
+            } catch (e: IOException) {
+                avisar(e.message ?: "No se pudo guardar el cambio")
+            }
+            versionDatos.intValue++
+        }
+    }
+
+    suspend fun leerRegistro(): List<EntradaRegistro> = withContext(Dispatchers.IO) { almacen.registro() }
+
+    fun borrarTodasLasTranscripciones() {
+        val carpeta = carpetaActual.value
+        aPapelera { almacen.borrarTodas(carpeta) }
+    }
+
+    fun exportar(formato: Exportador.Formato, lista: List<Transcripcion>) {
+        if (lista.isEmpty()) {
+            avisar("No hay transcripciones que exportar")
+            return
+        }
+        val carpeta = carpetaActual.value
+        lifecycleScope.launch {
+            try {
+                val archivo = withContext(Dispatchers.IO) {
+                    Exportador.exportar(this@MainActivity, formato, carpeta, lista).also {
+                        almacen.registrar("Exportación", "$carpeta: ${lista.size} transcripciones en ${formato.name}")
+                    }
+                }
+                Exportador.compartir(this@MainActivity, archivo, formato)
+            } catch (e: Exception) {
+                Log.e(TAG, "Error exportando", e)
+                avisar("No se pudo generar el archivo ${formato.extension.uppercase()}")
+            }
+        }
+    }
+
+    fun abrirAjustes() {
+        startActivity(Intent(this, SettingsActivity::class.java))
+    }
+
+    fun avisar(mensaje: String) {
+        runOnUiThread { Toast.makeText(this, mensaje, Toast.LENGTH_LONG).show() }
+    }
+
+    companion object {
+        private const val TAG = "Sanivox"
     }
 }

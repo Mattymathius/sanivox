@@ -14,5 +14,6 @@
 .cxx
 local.properties
 app/src/main/assets/vosk-model-es-0.42/
-  
- 
+/docs/*
+!/docs/criterios-aceptacion.md
+/log.txt

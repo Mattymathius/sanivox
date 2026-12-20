@@ -1,57 +1,111 @@
 package com.example.sanivox.ui.theme
 
-import android.os.Build
-import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.material3.*
+import android.app.Activity
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Shapes
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.unit.dp
+import androidx.core.view.WindowCompat
 import com.example.sanivox.DarkModeController
 
-private val DarkColorScheme = darkColorScheme(
+internal val DarkColorScheme = darkColorScheme(
     primary = BlueLight,
-    onPrimary = Color.Black,
-    secondary = BlueSecondary,
-    onSecondary = Color.Black,
-    error = RedError,
-    onError = Color.White,
-    background = GreyDark,
-    surface = GreyDark,
-    onBackground = Color.White,
-    onSurface = Color.White
+    onPrimary = Color(0xFF00213F),
+    primaryContainer = BlueContainerDark,
+    onPrimaryContainer = Color(0xFFD6E6FB),
+    secondary = BlueLight,
+    onSecondary = Color(0xFF00213F),
+    secondaryContainer = Color(0xFF263A50),
+    onSecondaryContainer = Color(0xFFD6E6FB),
+    tertiary = OrangeLight,
+    onTertiary = Color(0xFF2E1200),
+    tertiaryContainer = OrangeContainerDark,
+    onTertiaryContainer = Color(0xFFFFDCC7),
+    error = RedLight,
+    onError = Color(0xFF3B0503),
+    errorContainer = Color(0xFF6E1512),
+    onErrorContainer = Color(0xFFFFDAD6),
+    background = Night0,
+    onBackground = Color(0xFFE8EDF3),
+    surface = Night0,
+    onSurface = Color(0xFFE8EDF3),
+    surfaceVariant = Night4,
+    onSurfaceVariant = Color(0xFFBEC9D5),
+    surfaceTint = BlueLight,
+    surfaceContainerLowest = Color(0xFF0A0F15),
+    surfaceContainerLow = Night1,
+    surfaceContainer = Night2,
+    surfaceContainerHigh = Night3,
+    surfaceContainerHighest = Night4,
+    outline = Color(0xFF8795A4),
+    outlineVariant = Color(0xFF34414F)
 )
 
-private val LightColorScheme = lightColorScheme(
+internal val LightColorScheme = lightColorScheme(
     primary = BluePrimary,
     onPrimary = Color.White,
-    secondary = BlueSecondary,
+    primaryContainer = BlueContainer,
+    onPrimaryContainer = Color(0xFF001D36),
+    secondary = BluePrimary,
     onSecondary = Color.White,
-    error = RedError,
+    secondaryContainer = Color(0xFFC8DDF4),
+    onSecondaryContainer = Color(0xFF0B2E52),
+    tertiary = Orange,
+    onTertiary = Color.White,
+    tertiaryContainer = OrangeContainer,
+    onTertiaryContainer = Color(0xFF3A1500),
+    error = Red,
     onError = Color.White,
-    background = GreyLight,
-    surface = Color.White,
-    onBackground = Color.Black,
-    onSurface = Color.Black
+    errorContainer = Color(0xFFFFDAD6),
+    onErrorContainer = Color(0xFF410002),
+    background = Day0,
+    onBackground = Color(0xFF10161D),
+    surface = Day0,
+    onSurface = Color(0xFF10161D),
+    surfaceVariant = Day3,
+    onSurfaceVariant = Color(0xFF414C58),
+    surfaceTint = BluePrimary,
+    surfaceContainerLowest = Color.White,
+    surfaceContainerLow = Day1,
+    surfaceContainer = Day2,
+    surfaceContainerHigh = Day3,
+    surfaceContainerHighest = Day4,
+    outline = Color(0xFF6B7784),
+    outlineVariant = Color(0xFFC6D1DD)
 )
 
+private val Formas = Shapes(
+    extraSmall = RoundedCornerShape(12.dp),
+    small = RoundedCornerShape(12.dp),
+    medium = RoundedCornerShape(18.dp),
+    large = RoundedCornerShape(24.dp),
+    extraLarge = RoundedCornerShape(28.dp)
+)
+
+// Sin colores dinámicos (Material You): la paleta de Color.kt debe ser igual en todos los dispositivos.
 @Composable
 fun SanivoxTheme(
     darkTheme: Boolean = DarkModeController.darkMode.value,
-    dynamicColor: Boolean = true,
     content: @Composable () -> Unit
 ) {
-    val colorScheme = when {
-        dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
-            val context = LocalContext.current
-            if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+    val view = LocalView.current
+    SideEffect {
+        // El modo oscuro es el de la app y puede no coincidir con el del sistema.
+        val ventana = (view.context as? Activity)?.window ?: return@SideEffect
+        WindowCompat.getInsetsController(ventana, view).apply {
+            isAppearanceLightStatusBars = !darkTheme
+            isAppearanceLightNavigationBars = !darkTheme
         }
-
-        darkTheme -> DarkColorScheme
-        else -> LightColorScheme
     }
-
     MaterialTheme(
-        colorScheme = colorScheme,
+        colorScheme = if (darkTheme) DarkColorScheme else LightColorScheme,
+        shapes = Formas,
         typography = Typography,
         content = content
     )

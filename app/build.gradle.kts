@@ -12,8 +12,8 @@ android {
         applicationId = "com.example.sanivox"
         minSdk = 24
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 14
+        versionName = "1.8.2"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -28,25 +28,27 @@ android {
     }
 
     compileOptions {
-        // Usa Java 17 si ya actualizaste JDK y AGP
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
 
     kotlinOptions {
-        jvmTarget = "17" // Alineado con Java 17
+        jvmTarget = "17"
     }
 
     buildFeatures {
         compose = true
     }
-
-    composeOptions {
-        kotlinCompilerExtensionVersion = "1.5.13" // actualiza según el BOM
-    }
+    // Con Kotlin 2.0 y el plugin org.jetbrains.kotlin.plugin.compose ya no hace falta composeOptions.
 
     androidResources {
-        noCompress += listOf("tflite", "bin", "txt", "json", "conf", "mdl")
+        // Los ficheros del modelo Vosk se guardan sin comprimir en el APK: la copia inicial es más rápida.
+        noCompress += listOf("fst", "mdl", "raw", "int", "mat", "dubm", "ie", "stats", "conf", "txt", "json", "bin")
+    }
+
+    testOptions {
+        // Las pruebas unitarias usan clases de Android (org.json) sin emulador.
+        unitTests.isReturnDefaultValues = true
     }
 }
 
@@ -60,18 +62,22 @@ dependencies {
     implementation(libs.androidx.ui.graphics)
     implementation(libs.androidx.ui.tooling.preview)
     implementation(libs.androidx.material3)
+    // Desbloqueo con huella, cara o PIN del dispositivo
+    implementation(libs.androidx.biometric)
+    // biometric 1.1.0 trae fragment 1.2.5, que falla al pedir permisos con registerForActivityResult
+    implementation(libs.androidx.fragment)
 
-    // Vosk reconocimiento offline
+    // Vosk: reconocimiento de voz sin conexión
     implementation(libs.vosk.android)
 
-    // Tests
+    // Pruebas
     testImplementation(libs.junit)
+    testImplementation("org.json:json:20240303") // implementación real de org.json para las pruebas en la JVM
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)
     androidTestImplementation(platform(libs.androidx.compose.bom))
     androidTestImplementation(libs.androidx.ui.test.junit4)
 
-    // Debug tools
     debugImplementation(libs.androidx.ui.tooling)
     debugImplementation(libs.androidx.ui.test.manifest)
 }
